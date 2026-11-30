@@ -4,3 +4,7 @@ dist/
 *.log
 test-results/
 playwright-report/
+data/
+*.db
+*.sqlite
+*.sqlite3
