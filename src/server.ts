@@ -1,6 +1,13 @@
 import express from "express";
-import crypto from "crypto";
 import { getDatabase, closeDatabase } from "./db.js";
+import { validateOrderInput } from "./validators/order.validator.js";
+import { validateIdempotencyKey } from "./validators/idempotency-key.validator.js";
+import {
+  OrderService,
+  CustomerNotFoundError,
+  CreditLimitExceededError,
+  IdempotencyKeyMismatchError,
+} from "./services/order.service.js";
 
 const app = express();
 const port = Number(process.env.PORT ?? 3000);
@@ -41,234 +48,59 @@ app.get("/health", (_req, res) => {
   });
 });
 
-interface OrderItemInput {
-  productId: string;
-  quantity: number;
-  unitPricePaise: number;
-}
-
-interface CreateOrderRequest {
-  customerId: string;
-  items: OrderItemInput[];
-}
-
-interface ValidatedOrderData {
-  customerId: string;
-  items: OrderItemInput[];
-  totalPaise: number;
-}
-
-interface CreateOrderResponse {
-  orderId: string;
-  customerId: string;
-  totalPaise: number;
-  status: string;
-  createdAt: string;
-}
-
-interface ErrorResponse {
-  error: string;
-  code: string;
-}
-
-function validateOrderInput(
-  body: unknown
-): { valid: true; data: ValidatedOrderData } | { valid: false; error: ErrorResponse } {
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
-    return {
-      valid: false,
-      error: { error: "Request body must be a JSON object", code: "INVALID_BODY" },
-    };
-  }
-
-  const raw = body as Record<string, unknown>;
-  const { customerId, items } = raw;
-
-  if (typeof customerId !== "string" || customerId.trim() === "") {
-    return {
-      valid: false,
-      error: { error: "customerId must be a non-empty string", code: "INVALID_CUSTOMER_ID" },
-    };
-  }
-
-  if (!Array.isArray(items) || items.length === 0) {
-    return {
-      valid: false,
-      error: { error: "items must be a non-empty array", code: "INVALID_ITEMS" },
-    };
-  }
-
-  const validatedItems: OrderItemInput[] = [];
-
-  for (const item of items) {
-    if (
-      typeof item !== "object" ||
-      item === null ||
-      Array.isArray(item)
-    ) {
-      return {
-        valid: false,
-        error: { error: "Each item must be an object", code: "INVALID_ITEM" },
-      };
-    }
-
-    const itemRecord = item as Record<string, unknown>;
-
-    if (
-      typeof itemRecord.productId !== "string" ||
-      itemRecord.productId.trim() === ""
-    ) {
-      return {
-        valid: false,
-        error: {
-          error: "Each item must have a non-empty productId",
-          code: "INVALID_PRODUCT_ID",
-        },
-      };
-    }
-
-    const quantity = itemRecord.quantity as number;
-    const unitPricePaise = itemRecord.unitPricePaise as number;
-
-    if (!Number.isInteger(quantity) || quantity <= 0) {
-      return {
-        valid: false,
-        error: {
-          error: "Each item quantity must be a positive integer",
-          code: "INVALID_QUANTITY",
-        },
-      };
-    }
-
-    if (!Number.isSafeInteger(unitPricePaise) || unitPricePaise <= 0) {
-      return {
-        valid: false,
-        error: {
-          error: "Each item unitPricePaise must be a positive safe integer",
-          code: "INVALID_UNIT_PRICE",
-        },
-      };
-    }
-
-    validatedItems.push({
-      productId: itemRecord.productId as string,
-      quantity,
-      unitPricePaise,
-    });
-  }
-
-  // Calculate total on the server using integer paise arithmetic.
-  // Do not trust a client-provided total.
-  let totalPaise = 0;
-  for (const item of validatedItems) {
-    const lineTotal = item.quantity * item.unitPricePaise;
-    if (!Number.isSafeInteger(lineTotal)) {
-      return {
-        valid: false,
-        error: {
-          error: "Order line total exceeds safe integer limit",
-          code: "LINE_TOTAL_UNSAFE",
-        },
-      };
-    }
-    totalPaise += lineTotal;
-  }
-
-  if (!Number.isSafeInteger(totalPaise)) {
-    return {
-      valid: false,
-      error: {
-        error: "Order total exceeds safe integer limit",
-        code: "TOTAL_UNSAFE",
-      },
-    };
-  }
-
-  return {
-    valid: true,
-    data: {
-      customerId: customerId.trim(),
-      items: validatedItems,
-      totalPaise,
-    },
-  };
-}
-
-app.post("/api/orders", (_req, res) => {
+app.post("/api/orders", (req, res) => {
   try {
-    const validation = validateOrderInput(_req.body);
+    const keyValidation = validateIdempotencyKey(
+      req.headersDistinct["idempotency-key"]
+    );
+
+    if (!keyValidation.valid) {
+      res.status(400).json(keyValidation.error);
+      return;
+    }
+
+    const validation = validateOrderInput(req.body);
 
     if (!validation.valid) {
       res.status(400).json(validation.error);
       return;
     }
 
-    const { customerId, items, totalPaise } = validation.data;
-    const db = getDatabase();
+    const orderService = new OrderService();
+    const result = orderService.createOrderIdempotent({
+      ...validation.data,
+      idempotencyKey: keyValidation.key,
+    });
 
-    // Look up the customer in SQLite.
-    const customer = db
-      .prepare(
-        "SELECT customerId, creditLimitPaise FROM customers WHERE customerId = ?"
-      )
-      .get(customerId) as { customerId: string; creditLimitPaise: number } | undefined;
-
-    if (!customer) {
+    res.status(result.kind === "created" ? 201 : 200).json({
+      orderId: result.order.orderId,
+      customerId: result.order.customerId,
+      totalPaise: result.order.totalPaise,
+      status: result.order.status,
+      createdAt: result.order.createdAt,
+    });
+  } catch (error) {
+    if (error instanceof CustomerNotFoundError) {
       res.status(404).json({
         error: "Customer not found",
         code: "CUSTOMER_NOT_FOUND",
       });
       return;
     }
-
-    // Credit limit check: exact boundary is accepted, exceeding is rejected.
-    // totalPaise was calculated once during validation and is reused here
-    // for both the credit-limit check and database persistence.
-    if (totalPaise > customer.creditLimitPaise) {
+    if (error instanceof CreditLimitExceededError) {
       res.status(409).json({
         error: "Order total exceeds customer credit limit",
         code: "CREDIT_LIMIT_EXCEEDED",
       });
       return;
     }
-
-    // Generate order ID on the server.
-    const orderId = `ord_${crypto.randomUUID()}`;
-    const now = new Date().toISOString();
-
-    // Persist order and items in a transaction; roll back on failure.
-    const insertOrder = db.transaction(() => {
-      db.prepare(
-        `INSERT INTO orders (orderId, customerId, totalPaise, status, createdAt)
-         VALUES (?, ?, ?, ?, ?)`
-      ).run(orderId, customerId, totalPaise, "CREATED", now);
-
-      for (const item of items) {
-        db.prepare(
-          `INSERT INTO order_items (orderId, productId, quantity, unitPricePaise, lineTotalPaise)
-           VALUES (?, ?, ?, ?, ?)`
-        ).run(
-          orderId,
-          item.productId,
-          item.quantity,
-          item.unitPricePaise,
-          item.quantity * item.unitPricePaise
-        );
-      }
-    });
-
-    insertOrder();
-
-    const response: CreateOrderResponse = {
-      orderId,
-      customerId,
-      totalPaise,
-      status: "CREATED",
-      createdAt: now,
-    };
-
-    res.status(201).json(response);
-  } catch (_error) {
+    if (error instanceof IdempotencyKeyMismatchError) {
+      res.status(409).json({
+        error: "Idempotency key was already used with a different request",
+        code: "IDEMPOTENCY_KEY_MISMATCH",
+      });
+      return;
+    }
     // Do not expose internal error details to API clients.
     res.status(500).json({
       error: "Internal server error",

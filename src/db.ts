@@ -2,19 +2,36 @@ import Database from "better-sqlite3";
 import fs from "fs";
 import path from "path";
 
-const DB_PATH = path.join(process.cwd(), "data", "o2c.db");
+const DEFAULT_DB_PATH = path.join(process.cwd(), "data", "o2c.db");
 
+let dbPath: string = DEFAULT_DB_PATH;
 let db: Database.Database | undefined;
 
-export function getDatabase(): Database.Database {
-  if (!db) {
-    fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
-    db = new Database(DB_PATH);
-    db.pragma("foreign_keys = ON");
-    initializeSchema(db);
-    seedCustomers(db);
+export function initDatabase(customDbPath?: string): Database.Database {
+  if (db) {
+    throw new Error(
+      "Database already initialized. Call closeDatabase() before initializing a new database."
+    );
   }
-  return db;
+  dbPath = customDbPath ?? DEFAULT_DB_PATH;
+  if (dbPath !== ":memory:") {
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  }
+  const newDb = new Database(dbPath);
+  try {
+    newDb.pragma("foreign_keys = ON");
+    initializeSchema(newDb);
+    seedCustomers(newDb);
+  } catch (error) {
+    newDb.close();
+    throw error;
+  }
+  db = newDb;
+  return newDb;
+}
+
+export function getDatabase(): Database.Database {
+  return db ?? initDatabase();
 }
 
 export function closeDatabase(): void {
@@ -48,6 +65,14 @@ function initializeSchema(database: Database.Database): void {
       quantity INTEGER NOT NULL,
       unitPricePaise INTEGER NOT NULL,
       lineTotalPaise INTEGER NOT NULL,
+      FOREIGN KEY (orderId) REFERENCES orders(orderId)
+    );
+
+    CREATE TABLE IF NOT EXISTS idempotency_keys (
+      idempotencyKey TEXT PRIMARY KEY,
+      requestHash TEXT NOT NULL,
+      orderId TEXT NOT NULL,
+      createdAt TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (orderId) REFERENCES orders(orderId)
     );
   `);

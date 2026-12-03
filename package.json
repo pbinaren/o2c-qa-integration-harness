@@ -8,7 +8,8 @@
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
     "test:api": "playwright test",
-    "test:api:report": "playwright show-report"
+    "test:api:report": "playwright show-report",
+    "test:unit": "vitest run"
   },
   "keywords": [],
   "author": "",
@@ -24,6 +25,7 @@
   },
   "devDependencies": {
     "@playwright/test": "^1.65.1",
-    "@types/better-sqlite3": "^9.6.0"
+    "@types/better-sqlite3": "^9.6.0",
+    "vitest": "^5.1.2"
   }
 }

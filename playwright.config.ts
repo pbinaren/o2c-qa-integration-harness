@@ -2,6 +2,7 @@ import { defineConfig } from "@playwright/test";
 
 export default defineConfig({
   testDir: "./tests",
+  testIgnore: ["tests/unit/**", "tests/repository/**"],
   fullyParallel: true,
   reporter: "html",
   timeout: 30000,
