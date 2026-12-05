@@ -4,6 +4,22 @@ import path from "path";
 
 const DEFAULT_DB_PATH = path.join(process.cwd(), "data", "o2c.db");
 
+export function resolveDatabasePath(
+  customDbPath?: string,
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  if (customDbPath !== undefined) {
+    return customDbPath;
+  }
+
+  const envPath = env.O2C_DB_PATH;
+  if (typeof envPath === "string" && envPath.trim() !== "") {
+    return envPath;
+  }
+
+  return DEFAULT_DB_PATH;
+}
+
 let dbPath: string = DEFAULT_DB_PATH;
 let db: Database.Database | undefined;
 
@@ -13,7 +29,7 @@ export function initDatabase(customDbPath?: string): Database.Database {
       "Database already initialized. Call closeDatabase() before initializing a new database."
     );
   }
-  dbPath = customDbPath ?? DEFAULT_DB_PATH;
+  dbPath = resolveDatabasePath(customDbPath);
   if (dbPath !== ":memory:") {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   }
