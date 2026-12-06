@@ -91,4 +91,95 @@ describe("Database path selection", () => {
       }
     });
   });
+
+  describe("C. Default customer seeding", () => {
+    function readDefaultCustomer(
+      database: ReturnType<typeof initDatabase>
+    ): {
+      customerId: string;
+      creditLimitPaise: number;
+      createdAt: string;
+    } {
+      const customer = database
+        .prepare(
+          "SELECT customerId, creditLimitPaise, createdAt FROM customers WHERE customerId = ?"
+        )
+        .get("CUST-001") as
+        | { customerId: string; creditLimitPaise: number; createdAt: string }
+        | undefined;
+
+      expect(customer, "Expected seeded customer CUST-001").toBeDefined();
+      return customer!;
+    }
+
+    it("seeds CUST-001 with the default credit limit in a fresh database", () => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "o2c-db-seed-"));
+      const tempDbPath = path.join(tempDir, "seed.db");
+
+      try {
+        const database = initDatabase(tempDbPath);
+        const customer = readDefaultCustomer(database);
+
+        expect(customer.customerId).toBe("CUST-001");
+        expect(customer.creditLimitPaise).toBe(1000000);
+      } finally {
+        closeDatabase();
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it("preserves a modified credit limit when the database is reinitialized", () => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "o2c-db-seed-"));
+      const tempDbPath = path.join(tempDir, "seed.db");
+
+      try {
+        const firstConnection = initDatabase(tempDbPath);
+        const before = readDefaultCustomer(firstConnection);
+
+        firstConnection
+          .prepare(
+            "UPDATE customers SET creditLimitPaise = ? WHERE customerId = ?"
+          )
+          .run(250000, "CUST-001");
+        closeDatabase();
+
+        const secondConnection = initDatabase(tempDbPath);
+        const after = readDefaultCustomer(secondConnection);
+
+        expect(after.creditLimitPaise).toBe(250000);
+        expect(after.creditLimitPaise).not.toBe(1000000);
+        expect(after.customerId).toBe("CUST-001");
+        expect(after.createdAt).toBe(before.createdAt);
+      } finally {
+        closeDatabase();
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it("does not create duplicate customer rows when reinitialized", () => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "o2c-db-seed-"));
+      const tempDbPath = path.join(tempDir, "seed.db");
+
+      try {
+        initDatabase(tempDbPath);
+        closeDatabase();
+
+        const secondConnection = initDatabase(tempDbPath);
+        const rowCount = secondConnection
+          .prepare(
+            "SELECT COUNT(*) AS count FROM customers WHERE customerId = ?"
+          )
+          .get("CUST-001") as { count: number };
+        const totalCustomers = secondConnection
+          .prepare("SELECT COUNT(*) AS count FROM customers")
+          .get() as { count: number };
+
+        expect(rowCount.count).toBe(1);
+        expect(totalCustomers.count).toBe(1);
+      } finally {
+        closeDatabase();
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+  });
 });

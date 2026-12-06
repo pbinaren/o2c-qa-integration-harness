@@ -2,12 +2,8 @@ import express from "express";
 import { getDatabase, closeDatabase } from "./db.js";
 import { validateOrderInput } from "./validators/order.validator.js";
 import { validateIdempotencyKey } from "./validators/idempotency-key.validator.js";
-import {
-  OrderService,
-  CustomerNotFoundError,
-  CreditLimitExceededError,
-  IdempotencyKeyMismatchError,
-} from "./services/order.service.js";
+import { OrderService } from "./services/order.service.js";
+import { mapErrorToResponse } from "./http/error-response.js";
 
 const app = express();
 const port = Number(process.env.PORT ?? 3000);
@@ -80,32 +76,8 @@ app.post("/api/orders", (req, res) => {
       createdAt: result.order.createdAt,
     });
   } catch (error) {
-    if (error instanceof CustomerNotFoundError) {
-      res.status(404).json({
-        error: "Customer not found",
-        code: "CUSTOMER_NOT_FOUND",
-      });
-      return;
-    }
-    if (error instanceof CreditLimitExceededError) {
-      res.status(409).json({
-        error: "Order total exceeds customer credit limit",
-        code: "CREDIT_LIMIT_EXCEEDED",
-      });
-      return;
-    }
-    if (error instanceof IdempotencyKeyMismatchError) {
-      res.status(409).json({
-        error: "Idempotency key was already used with a different request",
-        code: "IDEMPOTENCY_KEY_MISMATCH",
-      });
-      return;
-    }
-    // Do not expose internal error details to API clients.
-    res.status(500).json({
-      error: "Internal server error",
-      code: "INTERNAL_ERROR",
-    });
+    const { status, body } = mapErrorToResponse(error);
+    res.status(status).json(body);
   }
 });
 

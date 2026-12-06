@@ -34,7 +34,7 @@ The project's direction is to apply AI-assisted quality engineering — test gen
 - Implement a correct, testable order-creation flow rather than a mock.
 - Separate HTTP concerns, validation, business rules, and persistence.
 - Make unsafe retries in distributed clients safe through idempotency keys.
-- Keep every layer independently testable (unit, repository, API).
+- Keep every layer independently testable (unit, repository, process, API).
 - Record verification evidence and limitations honestly.
 
 ### Current implementation status
@@ -52,7 +52,10 @@ The project's direction is to apply AI-assisted quality engineering — test gen
 | Configurable database path (`O2C_DB_PATH`) | Implemented |
 | Unit and repository tests (Vitest) | Implemented |
 | API tests (Playwright) | Implemented |
-| Cross-process concurrency verification | Manually verified; see the Milestone 6 document |
+| Deterministic SQLite contention test | Implemented |
+| Automated cross-process tests (`tests/process/`) | Implemented |
+| Database-busy HTTP handling (`503 DATABASE_BUSY`) | Implemented |
+| Concurrency-safe customer seeding | Implemented |
 | AI evaluation / model-driven test generation | **Not implemented — future direction** |
 
 The current codebase is an order API plus its test harness. It does not yet contain AI evaluation, model scoring, or autonomous test generation; those remain future development directions.
@@ -67,7 +70,7 @@ The current codebase is an order API plus its test harness. It does not yet cont
 | better-sqlite3 | `^13.2.0` | Synchronous SQLite driver |
 | tsx | `^4.23.15` | Development watch runner |
 | Vitest | `^5.1.2` | Unit and repository tests |
-| Playwright Test | `^1.65.1` | HTTP API tests |
+| Playwright Test | `^1.65.1` | HTTP API and cross-process tests |
 
 The project is ESM (`"type": "module"`), compiles with `module`/`moduleResolution` set to `NodeNext`, and emits to `dist/`. Source imports use explicit `.js` extensions, as required by NodeNext.
 
@@ -97,7 +100,8 @@ flowchart LR
 - Configures `express.json()` body parsing and the listening port (`PORT`, default `3000`).
 - Converts malformed JSON into a structured `400 INVALID_JSON` response.
 - Extracts the `Idempotency-Key` header as a list of distinct fields using `req.headersDistinct["idempotency-key"]`, so duplicate header fields are visible rather than silently joined.
-- Maps domain errors to HTTP status codes and stable error codes.
+- Delegates error-to-status mapping to `src/http/error-response.ts`, which maps domain errors and database-busy errors to stable HTTP status codes and error codes.
+- Returns `503 DATABASE_BUSY` only when `better-sqlite3` raises an exact `SQLITE_BUSY` error; other SQLite errors remain `500 INTERNAL_ERROR`.
 - Never exposes internal error details; unexpected failures return `500 INTERNAL_ERROR`.
 - Handles `SIGINT`/`SIGTERM` by stopping new connections, waiting for in-flight requests, closing the database, and exiting.
 
@@ -118,6 +122,7 @@ flowchart LR
 
 - Owns the runtime order and idempotency data-access SQL. Uses prepared statements only. Connection setup, schema DDL, and seeding live in `src/db.ts`; API tests also issue verification SQL directly.
 - Provides lookups (`findCustomerById`, `findOrderById`, `findIdempotencyKey`) and writes (`createOrder`, `createOrderWithIdempotency`).
+- `createOrderWithIdempotency` accepts an optional `Database.Database` connection as its fourth argument. It defaults to `getDatabase()`, so production callers are unchanged; the seam allows tests to exercise two independent connections against one file.
 - `createOrderWithIdempotency` runs inside `db.transaction(...)` and is invoked with `.immediate()`, taking a write lock at transaction start.
 - Re-checks the idempotency key **inside** the transaction. That check — not the service's preliminary lookup — is authoritative.
 - Inserts the order header, all order items, and the idempotency record in one atomic unit; any failure rolls the whole unit back.
@@ -127,7 +132,7 @@ flowchart LR
 - Opens a single `better-sqlite3` connection lazily on first use and caches it.
 - Enables `foreign_keys = ON`.
 - Creates the schema with `CREATE TABLE IF NOT EXISTS`.
-- Seeds customer `CUST-001` with a credit limit of `1,000,000` paise when absent.
+- Seeds customer `CUST-001` with a credit limit of `1,000,000` paise using `INSERT ... ON CONFLICT(customerId) DO NOTHING`. The seed inserts only when the row is absent, so an existing customer's `creditLimitPaise` and `createdAt` are preserved, and concurrent initializers do not fail on the primary key.
 - Resolves the database file path with the precedence described under [Database configuration](#database-configuration).
 - Supports `:memory:` for isolated tests.
 
@@ -188,7 +193,7 @@ Malformed JSON is rejected by Express before the route runs, returning `400 INVA
 
 ### Customer validation
 
-`customerId` must be a non-empty string after trimming. The customer must exist in the `customers` table. The schema seeds one customer, `CUST-001`, with `creditLimitPaise = 1000000`.
+`customerId` must be a non-empty string after trimming. The customer must exist in the `customers` table. The schema seeds one customer, `CUST-001`, with `creditLimitPaise = 1000000`. The seed is idempotent and never overwrites an existing `CUST-001` row.
 
 ### Server-side total calculation
 
@@ -254,13 +259,15 @@ Additional responses implemented by the same endpoint:
 |---|---|
 | Malformed JSON | `400` — `INVALID_JSON` |
 | Invalid body shape or item values | `400` — specific validation code |
-| Unexpected failure | `500` — `INTERNAL_ERROR` |
+| Database write lock held beyond the busy timeout | `503` — `DATABASE_BUSY` |
+| Unexpected failure, including non-`SQLITE_BUSY` SQLite errors | `500` — `INTERNAL_ERROR` |
 
 Notes:
 
 - "Same payload" means the same SHA-256 fingerprint of normalized request data. Identical JSON with reordered `items` is treated as different.
 - A replay returns the originally persisted order, not a freshly computed one.
 - The 409 body for a mismatch contains `{ "error": "...", "code": "IDEMPOTENCY_KEY_MISMATCH" }`.
+- `503 DATABASE_BUSY` is returned only for an exact `SQLITE_BUSY` error. The body is `{ "error": "Database temporarily unavailable", "code": "DATABASE_BUSY" }` and contains no driver message or stack trace. The backend does not retry automatically; a client should retry with the same `Idempotency-Key` and identical payload after a bounded backoff.
 
 ---
 
@@ -290,7 +297,14 @@ A blank or whitespace-only `O2C_DB_PATH` is treated as unset. The environment va
 
 ### `:memory:`
 
-Supported. `initDatabase(":memory:")` opens an in-memory database and skips directory creation. The repository tests use this for isolation. Because connections are per process, `:memory:` cannot be shared across server processes.
+Supported. `initDatabase(":memory:")` opens an in-memory database and skips directory creation. Most repository tests use this for isolation; the contention test uses a temporary file because it needs two independent connections to the same database. Because connections are per process, `:memory:` cannot be shared across server processes.
+
+### Busy timeout and lock contention
+
+- The connection is created with `new Database(dbPath)` and no explicit `timeout` option, so `better-sqlite3` uses its default 5-second busy timeout.
+- Order persistence uses `BEGIN IMMEDIATE`. If another connection holds a write lock for longer than that timeout, SQLite raises `SQLITE_BUSY`.
+- Only an exact `SQLITE_BUSY` maps to `503 DATABASE_BUSY` with the public body `{ "error": "Database temporarily unavailable", "code": "DATABASE_BUSY" }`. Other SQLite errors, including constraint and I/O failures, remain `500 INTERNAL_ERROR`.
+- The backend does not retry automatically, and WAL mode is not configured; the journal mode remains SQLite's default. A client can retry with the same idempotency key and payload after a bounded backoff.
 
 ### PowerShell example
 
@@ -366,7 +380,19 @@ npm start
 npm run test:unit
 ```
 
-Runs `vitest run` over `tests/unit/**/*.test.ts` and `tests/repository/**/*.test.ts`, as configured in `vitest.config.ts`. Service unit tests do not require a database (the repository is mocked); repository tests use in-memory SQLite; database-path tests use a temporary file. None of these suites require a running HTTP server.
+Runs `vitest run` over `tests/unit/**/*.test.ts` and `tests/repository/**/*.test.ts`, as configured in `vitest.config.ts`. Service unit tests do not require a database (the repository is mocked); most repository tests use in-memory SQLite, while `tests/repository/order.repository.contention.test.ts` uses two independent connections to a temporary file. Database-path and seed tests use temporary files and never open the default database. Unit tests also cover the SQLite error-to-HTTP mapping. None of these suites require a running HTTP server.
+
+### Process tests
+
+```powershell
+npm run test:process
+```
+
+Runs `npm run build`, then `playwright test --config playwright.process.config.ts`. The dedicated configuration targets `tests/process/` only, uses one worker, and does not configure a `baseURL` or `webServer`.
+
+Each scenario starts two independent `node dist/server.js` processes on dynamically allocated ports, both pointed at the same isolated temporary SQLite file. The suite verifies cross-process idempotency and the real HTTP error mapping (`503 DATABASE_BUSY` and `500 INTERNAL_ERROR`), then stops both processes and removes the temporary directory. No externally started server is required.
+
+The cross-process scenarios dispatch requests concurrently but do not force deterministic transaction overlap. The deterministic lock-contention evidence comes from `tests/repository/order.repository.contention.test.ts`, not from the process suite.
 
 ### API tests
 
@@ -422,24 +448,29 @@ The tests are split by the boundary they exercise.
 
 | Suite | Location | Tool | What it covers |
 |---|---|---|---|
-| Unit — service and database path | `tests/unit/` | Vitest | Business rules and idempotency decisions (repository mocked), plus database-path precedence (temporary file) |
-| Repository | `tests/repository/` | Vitest + in-memory SQLite | SQL correctness, transaction atomicity, rollback, foreign keys |
+| Unit — service, database, error mapping | `tests/unit/` | Vitest | Business rules and idempotency decisions (repository mocked), database-path precedence, seed preservation, and SQLite error-to-HTTP mapping |
+| Repository | `tests/repository/` | Vitest | SQL correctness, transaction atomicity, rollback, foreign keys, and deterministic two-connection lock contention |
+| Process | `tests/process/` | Playwright Test | Two independent server processes sharing one temporary database, plus real HTTP 503/500 error mapping |
 | API | `tests/api/` | Playwright | HTTP status codes, response bodies, and direct database persistence checks |
 
 Notable coverage already present:
 
 - Service: customer-not-found, credit-limit boundary, replay, mismatch, integrity error, and database-error propagation.
-- Repository: rollback when item insertion fails, rollback when the idempotency insert fails, and no mutation on a hash mismatch.
+- Repository: rollback when item insertion fails, rollback when the idempotency insert fails, and no mutation on a hash mismatch; a `BEGIN IMMEDIATE` lock held by one connection causes `SQLITE_BUSY` on a second connection, and the second connection replays correctly after the lock is released.
+- Process: same key + same payload produces one `201`, one `200`, and one persisted order; same key + different payloads produces one `201`, one `409`, and one persisted order; the losing request creates no order, items, or idempotency record. A held write lock produces `503 DATABASE_BUSY`, and a non-busy SQLite constraint produces `500 INTERNAL_ERROR`.
+- Database seeding: a fresh database receives `CUST-001` with `1,000,000` paise; a modified credit limit and `createdAt` survive close/re-initialization; re-initialization creates no duplicate row.
 - API: 201/200/409 idempotency behaviour, duplicate-header rejection, comma-containing keys, persistence of headers/items/amounts, rejected requests leaving no rows, and malformed JSON.
 
 Database use by test category:
 
-- Service unit tests mock the repository and do not open a database.
-- Repository tests use in-memory SQLite (`:memory:`).
+- Service and error-mapping unit tests use no database; seed unit tests open only their own temporary files.
+- Repository tests use in-memory SQLite (`:memory:`), except the contention test, which uses two connections to a temporary file.
 - Database-path tests use a temporary file under the OS temp folder and restore `O2C_DB_PATH` afterwards.
+- Process tests create one temporary directory and database per scenario, then stop both child processes and remove the directory.
+- API tests read and write the database used by the running server; the warning in [API tests](#api-tests) explains how to point both processes at a throwaway file.
 - Dedicated validator unit tests do not exist; validator behaviour (body and idempotency-key rules) is exercised through the API suite.
 
-For the historical test evidence and its status, see [docs/milestone-06-idempotency.md](docs/milestone-06-idempotency.md).
+For the historical test evidence and its status, see [docs/milestone-06-idempotency.md](docs/milestone-06-idempotency.md). For the Milestone 7 reliability design and final regression evidence, see [docs/milestone-07-reliability.md](docs/milestone-07-reliability.md).
 
 ---
 
@@ -449,9 +480,11 @@ For the historical test evidence and its status, see [docs/milestone-06-idempote
 o2c-qa-integration-harness/
 ├── src/
 │   ├── db.ts                          # Connection, path resolution, schema, seed
-│   ├── server.ts                      # Express app, routes, error mapping, shutdown
+│   ├── server.ts                      # Express app, routes, shutdown
+│   ├── http/
+│   │   └── error-response.ts          # Error-to-HTTP mapping (503 DATABASE_BUSY, 500)
 │   ├── repositories/
-│   │   └── order.repository.ts        # SQL, lookups, transactions
+│   │   └── order.repository.ts        # SQL, lookups, transactions, connection seam
 │   ├── services/
 │   │   └── order.service.ts           # Business rules, SHA-256, idempotency policy
 │   └── validators/
@@ -461,18 +494,24 @@ o2c-qa-integration-harness/
 │   ├── api/
 │   │   ├── health.spec.ts             # GET /health
 │   │   └── orders.spec.ts             # POST /api/orders
+│   ├── process/
+│   │   └── cross-process.spec.ts      # Two server processes, shared temp database
 │   ├── repository/
+│   │   ├── order.repository.contention.test.ts  # Deterministic SQLITE_BUSY
 │   │   └── order.repository.test.ts
 │   └── unit/
-│       ├── db.test.ts
+│       ├── db.test.ts                 # Path precedence and seed preservation
+│       ├── error-response.test.ts     # SQLITE_BUSY and existing mappings
 │       └── order.service.test.ts
 ├── docs/
-│   └── milestone-06-idempotency.md
+│   ├── milestone-06-idempotency.md
+│   └── milestone-07-reliability.md
 ├── data/                              # Runtime SQLite files (git-ignored)
 ├── dist/                              # Compiled output (git-ignored)
 ├── package.json
 ├── package-lock.json
 ├── playwright.config.ts
+├── playwright.process.config.ts
 ├── tsconfig.json
 └── vitest.config.ts
 ```
@@ -483,13 +522,17 @@ o2c-qa-integration-harness/
 
 - Only order creation and health checking are implemented; there are no read, update, cancel, or listing endpoints.
 - Credit checking is per order and does not aggregate a customer's existing exposure.
-- Cross-process idempotency was verified for concurrent dispatch, not for deterministic transaction overlap; no exhaustive concurrency stress test exists.
+- Cross-process idempotency is covered by an automated concurrent-dispatch suite, but deterministic full transaction overlap across separate processes is not proven; no exhaustive concurrency stress test exists.
+- Concurrent first-time schema initialization has not been tested end-to-end. The seed itself is a single concurrency-safe upsert, but schema DDL still runs independently in each process.
+- Schema DDL remains outside an explicit initialization transaction.
+- The SQLite busy timeout remains at its existing 5 seconds. There is no automatic retry and no WAL configuration.
 - Crash-before-commit and crash-after-commit behaviour has been reasoned about but not experimentally tested.
 - Replay does not re-validate the customer's current existence or credit limit; the original result is returned by design, but the consequences of later customer changes are untested.
 - Idempotency records have no retention, expiry, or cleanup policy.
 - The API has no authentication, authorisation, rate limiting, or structured request logging.
 - SQLite is a single-file, single-writer store; the design is not a substitute for a production database.
-- There is no CI workflow and no aggregated test script; checks are run manually.
+- Test files are not included in the current `tsconfig.json` typecheck scope; they are transpiled by Vitest and Playwright when they run.
+- There is no CI workflow and no single aggregate `test` script; typecheck, build, unit, repository, process, and API suites are run separately.
 
 ---
 
@@ -499,13 +542,15 @@ The following are future directions, not implemented functionality:
 
 - AI-assisted test generation and failure analysis against this API as the system under test.
 - An evaluation harness with scoring and regression tracking for generated tests.
-- A deterministic, harnessed multi-process concurrency test (barrier/lock, forced overlap) to replace the manual experiments.
+- A deterministic barrier-based full transaction-overlap stress test across separate processes. The current process suite covers concurrent dispatch, not forced overlap.
+- An end-to-end test of two processes racing to initialize and seed a brand-new database file.
 - Crash-injection tests for before-commit and after-commit windows.
 - A documented idempotency retention policy.
-- CI that runs typecheck, build, unit tests, and API tests against an isolated database.
+- CI that runs typecheck, build, unit, repository, process, and API tests against isolated databases.
 
 ---
 
 ## Related documentation
 
 - [Milestone 6 — Idempotency implementation and verification](docs/milestone-06-idempotency.md)
+- [Milestone 7 — Reliability hardening](docs/milestone-07-reliability.md)

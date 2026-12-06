@@ -1,6 +1,6 @@
 # Milestone 6 — Order Idempotency
 
-**Status:** Steps 1–4A implemented and committed. Step 4B/4C cross-process verification completed manually by the project owner.
+**Status:** Steps 1–4A implemented and committed. Step 4B/4C cross-process verification was completed manually at the time of Milestone 6. Milestone 7 later added an automated process suite and changed `SQLITE_BUSY` handling; see [Milestone 7 — Reliability hardening](milestone-07-reliability.md).
 **Scope:** Making `POST /api/orders` safe to retry, across both repeated calls and multiple server processes sharing one SQLite file.
 **Documentation snapshot:** 2026-12-06.
 
@@ -57,7 +57,9 @@ return runTransaction.immediate();
 
 `.immediate()` begins the transaction with a write lock (`BEGIN IMMEDIATE`). This prevents two writers from both passing a read-then-insert check and is the core reason the guarantee holds at the database layer rather than only in process memory.
 
-Contention beyond the driver's default five-second busy timeout (`timeout: 5000` in `better-sqlite3`) causes SQLite to raise `SQLITE_BUSY`. The application currently has no retry or backoff handling, so that error falls through to the catch-all handler and is returned as `HTTP 500 INTERNAL_ERROR` (`src/server.ts:104-108`).
+Contention beyond the driver's default five-second busy timeout (`timeout: 5000` in `better-sqlite3`) causes SQLite to raise `SQLITE_BUSY`. At Milestone 6 completion, the application had no retry or backoff handling and that error fell through to the catch-all handler as `HTTP 500 INTERNAL_ERROR`.
+
+> **Milestone 7 update:** an exact `SQLITE_BUSY` now maps to `503 DATABASE_BUSY` with a public, non-leaking body. Other SQLite errors remain `500 INTERNAL_ERROR`. The backend still does not retry automatically; a client should retry with the same idempotency key and identical payload after a bounded backoff. See [Milestone 7 — Reliability hardening](milestone-07-reliability.md).
 
 ### Authoritative check inside the transaction
 
@@ -199,6 +201,8 @@ This was verified against Node.js v26.13.0 and Express 5. The API test sends gen
 | Credit limit exceeded | `409` | `CREDIT_LIMIT_EXCEEDED` |
 | Unhandled failure | `500` | `INTERNAL_ERROR` |
 
+> **Milestone 7 update:** an exact `SQLITE_BUSY` is now `503 DATABASE_BUSY`. Every other unhandled failure, including non-busy SQLite errors, remains `500 INTERNAL_ERROR`.
+
 The route distinguishes creation from replay with `result.kind`:
 
 ```ts
@@ -264,7 +268,9 @@ The tests never open the default `data/o2c.db`.
 
 ## 6. Step 4B/4C — Cross-process verification experiments
 
-These experiments were executed manually by the project owner with two independent Node.js server processes. They are **not** automated tests in the repository, and they were not re-run during this documentation task.
+These experiments were executed manually by the project owner with two independent Node.js server processes at the time of Milestone 6. They are **not** automated tests in this milestone's record, and they were not re-run during this documentation task.
+
+> **Milestone 7 update:** the concurrent-dispatch scenarios below were later automated in `tests/process/cross-process.spec.ts` (run with `npm run test:process`). That suite still dispatches requests concurrently; it does not force deterministic transaction overlap. A separate repository contention test deterministically holds a `BEGIN IMMEDIATE` lock against a second connection. See [Milestone 7 — Reliability hardening](milestone-07-reliability.md).
 
 **Shared setup**
 
@@ -300,7 +306,7 @@ These experiments were executed manually by the project owner with two independe
 
 ### What these experiments do and do not show
 
-They demonstrate correct behaviour when two independent processes dispatch requests against a shared database. They were concurrent-dispatch experiments. They do **not** prove that the transactions deterministically overlapped, and they are not an exhaustive concurrency stress test. See the limitations below.
+They demonstrate correct behaviour when two independent processes dispatch requests against a shared database. They were concurrent-dispatch experiments. They do **not** prove that the transactions deterministically overlapped, and they are not an exhaustive concurrency stress test. The Milestone 7 process suite automates the same outcomes but retains that limitation. See the limitations below.
 
 ---
 
@@ -329,6 +335,8 @@ Earlier API and repository results are part of the project history. No test was 
 - Same key + same payload → `201` then `200`, same order ID, one order and one idempotency record, total `3,000` paise.
 - Same key + different payloads → one `201`, one `409 IDEMPOTENCY_KEY_MISMATCH`, one order and one idempotency record, winning total `3,000` paise.
 
+Milestone 7 later automated these two concurrent-dispatch scenarios; the manual results above remain the Milestone 6 record.
+
 ### 7.3 Conceptual only — discussed, not experimentally verified
 
 - Crash before commit.
@@ -344,7 +352,8 @@ These have not been tested and must not be described as completed.
 
 ### Concurrency
 
-- Concurrent dispatch across two processes was verified, but **deterministic transaction overlap was not proven**.
+- Concurrent dispatch across two processes was verified manually at Milestone 6 and is now covered by an automated process suite, but **deterministic full transaction overlap across separate processes was not proven**.
+- The Milestone 7 repository contention test deterministically proves lock contention and `SQLITE_BUSY` for one two-connection pair; it is not a full cross-process overlap stress test.
 - No exhaustive concurrency stress test has been performed (many processes, many keys, sustained load, mixed replays and mismatches).
 - `BEGIN IMMEDIATE` plus the in-transaction re-check provides the mechanism; the experiments demonstrate outcomes, not a formal proof.
 
@@ -370,7 +379,7 @@ These have not been tested and must not be described as completed.
 
 These are open options, not an approved plan:
 
-1. Replace the manual experiments with an automated two-process test that forces overlap (lock/barrier) and asserts one order and one idempotency record.
+1. Add a deterministic barrier-based full transaction-overlap stress test across separate processes. Milestone 7 already added an automated two-process concurrent-dispatch suite; that suite does not force overlap.
 2. Add crash-injection tests for the before-commit and after-commit windows.
 3. Decide and document an idempotency retention policy.
 4. Decide whether replay should revalidate current customer state, and record the rationale either way.
@@ -381,12 +390,16 @@ These are open options, not an approved plan:
 
 | Path | Relevance |
 |---|---|
-| `src/db.ts` | Schema, connection lifecycle, path resolution |
-| `src/server.ts` | Route, header extraction, error-to-status mapping |
+| `src/db.ts` | Schema, connection lifecycle, path resolution, concurrency-safe seed |
+| `src/server.ts` | Route, header extraction, delegation to error mapping |
+| `src/http/error-response.ts` | Error-to-HTTP mapping, including `503 DATABASE_BUSY` (Milestone 7) |
 | `src/services/order.service.ts` | Idempotency policy and SHA-256 fingerprint |
-| `src/repositories/order.repository.ts` | SQL, `.immediate()` transaction, authoritative re-check |
+| `src/repositories/order.repository.ts` | SQL, `.immediate()` transaction, authoritative re-check, optional connection injection |
 | `src/validators/idempotency-key.validator.ts` | Pure key validation |
 | `tests/api/orders.spec.ts` | End-to-end idempotency and persistence tests |
 | `tests/unit/order.service.test.ts` | Service-level idempotency tests |
+| `tests/unit/error-response.test.ts` | SQLite busy and existing error-mapping tests (Milestone 7) |
 | `tests/repository/order.repository.test.ts` | Transaction and rollback tests |
-| `tests/unit/db.test.ts` | Database-path precedence tests |
+| `tests/repository/order.repository.contention.test.ts` | Deterministic two-connection `SQLITE_BUSY` test (Milestone 7) |
+| `tests/process/cross-process.spec.ts` | Automated two-process idempotency and HTTP mapping tests (Milestone 7) |
+| `tests/unit/db.test.ts` | Database-path precedence and seed preservation tests |

@@ -95,15 +95,13 @@ function initializeSchema(database: Database.Database): void {
 }
 
 function seedCustomers(database: Database.Database): void {
-  const existing = database
-    .prepare("SELECT customerId FROM customers WHERE customerId = ?")
-    .get("CUST-001");
-
-  if (!existing) {
-    database
-      .prepare(
-        "INSERT INTO customers (customerId, creditLimitPaise) VALUES (?, ?)"
-      )
-      .run("CUST-001", 1000000);
-  }
+  // Single upsert so concurrent initializers cannot observe a missing row and
+  // then both attempt to insert it. Existing customer data is left untouched.
+  database
+    .prepare(
+      `INSERT INTO customers (customerId, creditLimitPaise)
+       VALUES (?, ?)
+       ON CONFLICT(customerId) DO NOTHING`
+    )
+    .run("CUST-001", 1000000);
 }

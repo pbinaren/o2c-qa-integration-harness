@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit",
     "test:api": "playwright test",
     "test:api:report": "playwright show-report",
+    "test:process": "npm run build && playwright test --config playwright.process.config.ts",
     "test:unit": "vitest run"
   },
   "keywords": [],

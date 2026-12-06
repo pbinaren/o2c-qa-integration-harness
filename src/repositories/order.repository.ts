@@ -1,3 +1,4 @@
+import type Database from "better-sqlite3";
 import { getDatabase } from "../db.js";
 
 export interface CustomerRecord {
@@ -96,9 +97,10 @@ export function createOrder(order: CreateOrderInput): void {
 export function createOrderWithIdempotency(
   order: CreateOrderInput,
   idempotencyKey: string,
-  requestHash: string
+  requestHash: string,
+  database: Database.Database = getDatabase()
 ): IdempotencyResult {
-  const db = getDatabase();
+  const db = database;
   const runTransaction = db.transaction((): IdempotencyResult => {
     // Authoritative recheck inside the transaction
     const existing = db
